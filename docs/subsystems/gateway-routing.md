@@ -3072,9 +3072,12 @@ reasoning and client tool calls. They carry sources, not invented
 `url_citation` annotations: the shared search result has no citation offsets
 in the model's answer. Native Responses passthrough is unchanged. A client
 sends the item back in its next input (Codex replays its output).
-`parseResponses` leaves it out, as before, unless Claude's signed thinking
-is in the same assistant run: then the search was magpie's own round for a
-Claude reply, which Claude wrote as two messages (thinking and magpie's
+`parseResponses` keeps its query and supplied source URLs. When no Claude
+signed thinking is in the same assistant run, `searchRoundsBack` writes
+them as assistant text, without inventing a tool call or a result body.
+When Claude's signed thinking is in the same assistant run, the search was
+magpie's own round for a Claude reply, which Claude wrote as two messages
+(thinking and magpie's
 `web_search` call; then, after the result, more thinking and the answer).
 `searchRoundsBack` splits the run there into the call and a result naming
 the query and the pages found (what the search said was not kept), so the
@@ -3083,7 +3086,7 @@ them. Told as one message, Claude on Bedrock refused the next turn 400
 "thinking or redacted_thinking blocks in the latest assistant message
 cannot be modified" and Codex retried until the stream gave up (oreoft on
 Discord; `TestClaudeThinkingAroundMagpieSearchGoesBackAsWritten`,
-`TestSearchWithoutClaudeThinkingStaysOut` in
+`TestSearchWithoutClaudeThinkingGoesBackAsText` in
 [`claude_search_round_test.go`](../../internal/gateway/claude_search_round_test.go)).
 
 For `agy-cli` (`oneCallARound`), `parseTranslated` leaves the items out
