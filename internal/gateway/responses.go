@@ -538,10 +538,11 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 				if part.Text != "" || part.Sealed != nil || part.Signature != "" {
 					r.Messages = append(r.Messages, Message{Role: "assistant", Parts: []Part{part}})
 				}
-			case it.Type == "web_search_call" && it.Action != nil && strings.TrimSpace(it.Action.Query) != "":
+			case it.Type == "web_search_call" && (it.Status == "completed" || it.Status == "") && it.Action != nil && strings.TrimSpace(it.Action.Query) != "":
 				// where a search ran in the turn: magpie's own search round
-				// for a Claude reply is put back (searchRoundsBack), and
-				// otherwise it goes, as before
+				// for a Claude reply is put back (searchRoundsBack). Only a
+				// completed call is history; an unstated status is a legacy
+				// client whose completed calls carried no status.
 				var hits []Hit
 				for _, s := range it.Action.Sources {
 					if s.URL != "" {

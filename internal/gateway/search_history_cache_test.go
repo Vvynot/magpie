@@ -2,6 +2,9 @@ package gateway
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -120,5 +123,116 @@ func TestSearchHistoryWithoutClaudeThinkingReachesChatUpstream(t *testing.T) {
 	}
 	if len(calls) != 1 || calls["call_cache"] != 1 || len(results) != 1 || results["call_cache"] != 1 {
 		t.Fatalf("tool calls %v, results %v: %s", calls, results, f.got)
+	}
+}
+
+// Only a completed search, or a legacy call with no status, is history.
+// A failed or still-running call has no result to carry into the next
+// translated turn.
+func TestSearchHistoryRetainsOnlyCompletedOrLegacyUnstatedCalls(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  string
+		retains bool
+	}{
+		{name: "completed", status: "completed", retains: true},
+		{name: "legacy unstated", status: "", retains: true},
+		{name: "failed", status: "failed", retains: false},
+		{name: "in progress", status: "in_progress", retains: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := searchHistoryCacheInput
+			if tc.status == "" {
+				body = strings.Replace(body, `"status":"completed",`, "", 1)
+			} else if tc.status != "completed" {
+				body = strings.Replace(body, `"status":"completed"`, `"status":"`+tc.status+`"`, 1)
+			}
+			if tc.status != "completed" && body == searchHistoryCacheInput {
+				t.Fatal("test fixture did not replace the search status")
+			}
+			req, err := parseResponses([]byte(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			gemini, err := buildGemini(req, "gemini-3.8-flash")
+			if err != nil {
+				t.Fatal(err)
+			}
+			vertex, err := buildVertex(req, "gemini-3.8-flash")
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := 0
+			if tc.retains {
+				want = 1
+			}
+			for name, wire := range map[string][]byte{
+				"Chat":     buildChat(req, "m", "relay.example", false),
+				"Messages": buildAnthropic(req, "m"),
+				"Gemini":   gemini,
+				"Vertex":   vertex,
+			} {
+				t.Run(name, func(t *testing.T) {
+					for _, value := range []string{
+						"UNIQUE_SEARCH_QUERY_CACHE",
+						"https://example.invalid/UNIQUE_SEARCH_SOURCE_CACHE",
+					} {
+						if got := strings.Count(string(wire), value); got != want {
+							t.Errorf("%s appears %d times, want %d:\n%s", value, got, want, wire)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+// A Responses provider that runs its own search receives the client's
+// items as sent. The translated history rule must not rewrite the native
+// relay or discard unfinished/failed calls there.
+func TestResponsesNativePassthroughKeepsSearchStatuses(t *testing.T) {
+	noRests()
+	t.Cleanup(noRests)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	f := &fake{
+		t:     t,
+		ctype: "application/json",
+		reply: `{"id":"resp_native_search","object":"response","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":1}}`,
+	}
+	up := httptest.NewServer(f)
+	t.Cleanup(up.Close)
+	if err := provider.Save(provider.Provider{
+		ID: "fake", Name: "Fake", Key: "k", Models: []string{"m1"},
+		Responses: up.URL + "/v1", Searches: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const input = `[
+		{"type":"message","role":"user","content":"Search first."},
+		{"type":"web_search_call","id":"ws_failed","status":"failed","action":{"type":"search","query":"FAILED_NATIVE_QUERY","sources":[{"type":"url","url":"https://example.invalid/failed"}]}},
+		{"type":"web_search_call","id":"ws_running","status":"in_progress","action":{"type":"search","query":"RUNNING_NATIVE_QUERY","sources":[{"type":"url","url":"https://example.invalid/running"}]}},
+		{"type":"web_search_call","id":"ws_legacy","action":{"type":"search","query":"LEGACY_NATIVE_QUERY","sources":[{"type":"url","url":"https://example.invalid/legacy"}]}},
+		{"type":"web_search_call","id":"ws_completed","status":"completed","action":{"type":"search","query":"COMPLETED_NATIVE_QUERY","sources":[{"type":"url","url":"https://example.invalid/completed"}]}},
+		{"type":"message","role":"user","content":"Continue."}
+	]`
+	body := `{"model":"fake/m1","stream":false,"prompt_cache_key":"native-search-status","input":` + input + `}`
+	code, reply := post(t, "/v1/responses", body)
+	if code != http.StatusOK || !strings.Contains(reply, `"status":"completed"`) {
+		t.Fatalf("status %d: %s", code, reply)
+	}
+
+	var sent, original struct {
+		Input []any `json:"input"`
+	}
+	if err := json.Unmarshal(f.got, &sent); err != nil {
+		t.Fatalf("native Responses request: %v: %s", err, f.got)
+	}
+	if err := json.Unmarshal([]byte(`{"input":`+input+`}`), &original); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(sent.Input, original.Input) {
+		t.Fatalf("native Responses passthrough changed search items:\n got: %s\nwant: %s", f.got, input)
 	}
 }
