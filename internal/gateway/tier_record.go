@@ -80,7 +80,7 @@ func tierWord(t string) string {
 // try sent is the one that answered or failed.
 func noteWireTier(ctx context.Context, to provider.Protocol, body []byte) {
 	if w, _ := ctx.Value(wireAtKey{}).(*wireAt); w != nil {
-		w.tier = bodyTier(to, body)
+		w.tier, w.tierSet = bodyTier(to, body), true
 	}
 }
 

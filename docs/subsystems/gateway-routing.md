@@ -654,6 +654,28 @@ rule. This changes the trace, not the candidates' routing order.
 `TestTraceSharedGroupKeepsItsNestedRulePath` and
 `TestRuleNamingARotateGroupKeepsItsTurns` hold these boundaries.
 
+### Inference and Prompt Diff correlation
+
+Every call to `Provider.Do` creates one `Route.Inferences` entry. The
+final-egress Prompt Diff hook creates an opaque `requestTraceId`
+immediately before that call, and the same ID appears on the inference and
+its Diff. Correlation uses this ID rather than list length, so an internal
+auth or format retry within one Try retains each dispatched request, while
+a failure before dispatch creates no inference. Usage from a completed
+round belongs to its last dispatched call; earlier failed sends keep their
+zero-token status. The service tier is read from each dispatch's final
+body, so a fallback without Flex keeps its own default tier rather than
+inheriting the refused send's tier. Only a successful final dispatch whose
+reply reaches the client is `final`. Search rounds remain `continuation`,
+and a later Try
+within the client request starts a `retry`. This is the route accounting
+for an agent request such as Codex Responses routed to an external
+provider. Native Codex and subscription paths keep their existing bridge,
+eligibility, and authentication rules; this ledger does not bypass or
+change them. See [`trace.go`](../../internal/gateway/trace.go),
+[`inference_capture.go`](../../internal/gateway/inference_capture.go) and
+[`promptdiff.go`](../../internal/gateway/promptdiff.go).
+
 ## Constraints and failure behavior
 
 - A request `serve` answers itself before routing it (`turnedAway`: an unknown or switched-off model, a paused key, an account outside a key's accounts, every account held at its usage cap, a sealed subagent task and the rest) gets a finished row on the Routing page with its status and reason (`turnedAwayRoute` in [`turned_away_route.go`](../../internal/gateway/turned_away_route.go)) beside its usage row. Before, it had the usage row only. A Codex compaction held at the cap set in magpie answered "You've hit your usage limit" every turn, and the Routing page showed nothing (canlee886 on X; `TestTurnedAwayRequestHasARoute`, `TestCodexPathCappedLeavingModelCompactsLocally`).

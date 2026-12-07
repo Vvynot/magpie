@@ -405,6 +405,35 @@ func TestHideRequestTextKeptUnlessSent(t *testing.T) {
 	}
 }
 
+// Detailed Prompt Diff is an explicit machine-local opt-in. Older pages
+// must not silently turn it off. Turning Show request content off clears it,
+// so a later re-enable does not bring back a hidden consent.
+func TestPromptDiffDetailedKeptUnlessSentAndClearedByHideRequestText(t *testing.T) {
+	cur := settings.Defaults()
+	cur.PromptDiffDetailed = true
+	in, err := Merge([]byte(`{"theme":"dark"}`), cur, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !in.PromptDiffDetailed {
+		t.Error("a save that did not send promptDiffDetailed turned it off")
+	}
+	in, err = Merge([]byte(`{"theme":"dark","promptDiffDetailed":false}`), cur, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.PromptDiffDetailed {
+		t.Error("promptDiffDetailed sent false left it on")
+	}
+	in, err = Merge([]byte(`{"theme":"dark","promptDiffDetailed":true,"hideRequestText":true}`), cur, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.PromptDiffDetailed {
+		t.Error("Show request content off left detailed Prompt Diff enabled")
+	}
+}
+
 // netube99 on X: Settings → Images refused minimax-cn/MiniMax-H3-Image with
 // "no model … to generate images" when the key serves no chat model.
 func TestImageGenAcceptsMiniMaxImageModel(t *testing.T) {

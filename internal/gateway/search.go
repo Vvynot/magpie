@@ -1543,6 +1543,9 @@ func (s *Server) searchRounds(ctx context.Context, q *Request, tool string, held
 			}
 		}
 		res := col.finish()
+		if capture := inferenceCaptureOf(ctx); capture != nil {
+			capture.recordUsage(this, q.Effort)
+		}
 		var calls []Part
 		var at []int // where in the reply each call is
 		for i, p := range res.Parts {
@@ -1651,6 +1654,9 @@ func (s *Server) askTranslated(p provider.Provider, to provider.Protocol, model 
 			return nil, 502, nameOnce(p, err.Error())
 		}
 		if res.StatusCode >= 400 {
+			if capture := inferenceCaptureOf(ctx); capture != nil {
+				capture.setTarget(actual, q.Effort)
+			}
 			b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 			res.Body.Close()
 			if first {
@@ -1660,6 +1666,9 @@ func (s *Server) askTranslated(p provider.Provider, to provider.Protocol, model 
 		}
 		first = false
 		to = actual
+		if capture := inferenceCaptureOf(ctx); capture != nil {
+			capture.setTarget(actual, q.Effort)
+		}
 		rd, sse := eventStream(res)
 		if !sse {
 			b, _ := io.ReadAll(io.LimitReader(rd, 1<<20))

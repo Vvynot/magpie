@@ -328,6 +328,39 @@
 .rt-steps li.aside::before { background: none; border: 1px solid var(--muted); width: 4px; height: 4px; }
 .rt-steps li.ok::before { background: var(--green); }
 .rt-steps li.bad::before { background: var(--red); -webkit-mask: var(--x-mark) center / contain no-repeat; mask: var(--x-mark) center / contain no-repeat; border-radius: 0; transform: scale(1.5); }
+/* provider inference ledger: usage belongs to the outbound request, not
+   to the client request that may have called several times */
+.rt-inf-ledger { margin-top: 8px; border: 1px solid var(--line-2); border-radius: 8px; background: var(--card); overflow: hidden; }
+.rt-inf-ledger[hidden] { display: none; }
+.rt-inf-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px 20px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+.rt-inf-title { display: grid; gap: 1px; min-width: 0; }
+.rt-inf-title b { font-size: 12.5px; color: var(--fg); }
+.rt-inf-title span { font-size: 11px; color: var(--muted); }
+.rt-inf-rates { display: flex; align-items: flex-start; gap: 18px; flex: none; }
+.rt-inf-rate { display: grid; gap: 0; min-width: 9.5em; }
+.rt-inf-rate .k { font-size: 10.5px; line-height: 14px; color: var(--muted); }
+.rt-inf-rate .v { font-size: 16px; line-height: 19px; color: var(--fg); font-variant-numeric: tabular-nums; }
+.rt-inf-row { display: grid; gap: 3px; padding: 8px 12px; border-top: 1px solid var(--line); }
+.rt-inf-row:first-of-type { border-top: 0; }
+.rt-inf-row.final { background: color-mix(in srgb, var(--green-soft, var(--card-2)) 45%, transparent); }
+.rt-inf-identity, .rt-inf-usage, .rt-inf-diff { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; min-width: 0; }
+.rt-inf-index { flex: none; color: var(--fg); font-variant-numeric: tabular-nums; }
+.rt-inf-role { flex: none; padding: 0 5px; border-radius: 5px; font-size: 10.5px; line-height: 17px; color: var(--fg-2); background: var(--card-2); }
+.rt-inf-row.continuation .rt-inf-role { color: var(--amber); background: var(--amber-soft); }
+.rt-inf-row.final .rt-inf-role { color: var(--green); background: var(--green-soft); }
+.rt-inf-identity code { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: var(--code-style, normal) calc(500 + var(--code-shift, 0)) 11px/1.5 var(--code-font, var(--code)); color: var(--fg-2); }
+.rt-inf-try, .rt-inf-effort, .rt-inf-status { font-size: 10.5px; color: var(--muted); }
+.rt-inf-status { font-variant-numeric: tabular-nums; }
+.rt-inf-usage { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.rt-inf-usage .rt-inf-cost { margin-left: auto; color: var(--fg-2); }
+.rt-inf-diff { font-size: 10.5px; color: var(--muted); }
+.rt-inf-diff span + span::before { content: "·"; margin-right: 10px; color: var(--faint); }
+@media (max-width: 560px) {
+  .rt-inf-head { display: grid; }
+  .rt-inf-rates { width: 100%; }
+  .rt-inf-rate { min-width: 0; flex: 1; }
+  .rt-inf-usage .rt-inf-cost { margin-left: 0; }
+}
 
 /* where a try's time went: one stacked bar, magpie's, the network's and
    the vendor's told apart by a swatch, each part named with its time */

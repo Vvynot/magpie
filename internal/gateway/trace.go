@@ -90,17 +90,22 @@ type Route struct {
 	Session       string       `json:"session,omitempty"`       // the client's session id, never inferred from its model or account
 	TitleLink     *TitleLink   `json:"titleLink,omitempty"`     // digests only; display evidence, never account affinity
 	ParentMatched bool         `json:"parentMatched,omitempty"` // parent inferred for this view, not supplied by Codex
-	Usage         []RouteUsage `json:"usage,omitempty"`         // token tiers of billable tries; priced when read
-	Kind          string       `json:"kind,omitempty"`          // what the call is for, as Call's
-	For           *CallFor     `json:"for,omitempty"`           // the request it was made for, as Call's
-	Model         string       `json:"model"`                   // as the agent asked
-	Effort        string       `json:"effort,omitempty"`        // the reasoning the agent asked for; "" for none
-	Tier          string       `json:"tier,omitempty"`          // the service tier the agent asked for (bodyTier); "" for none
-	Provider      string       `json:"provider"`                // the provider the model resolved to
-	Group         *GroupRef    `json:"group,omitempty"`         // the routing group the agent asked for
-	Rule          *RuleHit     `json:"rule,omitempty"`          // the group's rules for it, when it has any
-	SealedTask    bool         `json:"sealedTask,omitempty"`    // only ChatGPT accounts can read this subagent's task
-	LeadAccount   string       `json:"leadAccount,omitempty"`   // the parent account put first for a sealed task
+	Usage         []RouteUsage `json:"usage,omitempty"`         // legacy token tiers of billable tries; priced when read
+	// Inferences: one entry for each request actually sent to a provider,
+	// including search continuations and retries. When present it is the
+	// source of truth for usage and cost; Usage remains for histories kept
+	// before inference-level accounting. Never inferred from Tries.
+	Inferences  []InferenceUsage `json:"inferences,omitempty"`
+	Kind        string           `json:"kind,omitempty"`        // what the call is for, as Call's
+	For         *CallFor         `json:"for,omitempty"`         // the request it was made for, as Call's
+	Model       string           `json:"model"`                 // as the agent asked
+	Effort      string           `json:"effort,omitempty"`      // the reasoning the agent asked for; "" for none
+	Tier        string           `json:"tier,omitempty"`        // the service tier the agent asked for (bodyTier); "" for none
+	Provider    string           `json:"provider"`              // the provider the model resolved to
+	Group       *GroupRef        `json:"group,omitempty"`       // the routing group the agent asked for
+	Rule        *RuleHit         `json:"rule,omitempty"`        // the group's rules for it, when it has any
+	SealedTask  bool             `json:"sealedTask,omitempty"`  // only ChatGPT accounts can read this subagent's task
+	LeadAccount string           `json:"leadAccount,omitempty"` // the parent account put first for a sealed task
 	// Compaction: the key or account that sealed the native compaction
 	// the request carries, the only one it went to (#1099): Routing says
 	// so, not that it is the only one on for the model (#2639)
@@ -263,6 +268,65 @@ func (u RouteUsage) PricingRecord(at time.Time) usage.Record {
 	return usage.Record{Time: at, Provider: u.Provider, ProviderKeyID: u.ProviderKeyID, Model: u.Model, Input: u.Input,
 		Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite, Reasoning: u.Reasoning,
 		TierSent: u.Tier, TierServed: u.TierServed}
+}
+
+// InferenceRole tells why another provider request was made.
+const (
+	// InferenceRetry is a request sent again after an earlier attempt was
+	// abandoned or failed.
+	InferenceRetry = "retry"
+	// InferenceContinuation is another model call in one client request,
+	// as when a search result is sent back to the model. It is not a retry.
+	InferenceContinuation = "continuation"
+	// InferenceFinal is the last successful model call whose reply reached
+	// the client.
+	InferenceFinal = "final"
+)
+
+// InferenceUsage binds accounting to one actual provider dispatch. Index is
+// one-based within its client Route; Try is the one-based Route.Tries entry
+// when the routing trace can name it. The embedded RouteUsage carries the
+// provider, model, key, token tiers and service tiers used to price this
+// inference alone.
+type InferenceUsage struct {
+	Index    int               `json:"index"`
+	Try      int               `json:"try,omitempty"`
+	Role     string            `json:"role"`
+	Protocol provider.Protocol `json:"protocol,omitempty"`
+	Effort   string            `json:"effort,omitempty"`
+	Status   int               `json:"status,omitempty"`
+	// TraceID is the anonymous, local correlation id created immediately
+	// before Provider.Do. Diff binding uses it, so insertions or reordered
+	// completions cannot attach one prompt's summary to another dispatch. It
+	// is not a provider request id and never contains private prompt text.
+	TraceID string `json:"requestTraceId,omitempty"`
+	// Diff is a content-free summary of this request against the previous
+	// inference. It is produced from the final outbound bytes.
+	Diff *PromptDiffSummary `json:"diff,omitempty"`
+	RouteUsage
+}
+
+// PricingRecord lets inference-level accounting reuse the ledger's
+// effective prices, as RouteUsage.PricingRecord does.
+func (u InferenceUsage) PricingRecord(at time.Time) usage.Record {
+	return u.RouteUsage.PricingRecord(at)
+}
+
+// cloneInferences copies the list and every diff it points to, so a trace
+// snapshot sent to the GUI or written to history can't change under a
+// request still recording its next inference.
+func cloneInferences(in []InferenceUsage) []InferenceUsage {
+	if in == nil {
+		return nil
+	}
+	out := slices.Clone(in)
+	for i := range out {
+		if out[i].Diff != nil {
+			d := *out[i].Diff
+			out[i].Diff = &d
+		}
+	}
+	return out
 }
 
 // GroupRef is the routing group a request asked for.
@@ -1104,6 +1168,7 @@ func (t *trace) update(r *Route, f func(r *Route)) {
 			c.Left = append([]Weighed(nil), r.Left...)
 			c.Tries = append([]Try{}, r.Tries...)
 			c.Usage = append([]RouteUsage(nil), r.Usage...)
+			c.Inferences = cloneInferences(r.Inferences)
 			go saveRoute(c)
 		}
 	}
@@ -1299,6 +1364,7 @@ func (s *Server) Trace(ctx context.Context, after int64, wait time.Duration) Tra
 				c.Left = append([]Weighed(nil), r.Left...)
 				c.Tries = append([]Try{}, r.Tries...)
 				c.Usage = append([]RouteUsage(nil), r.Usage...)
+				c.Inferences = cloneInferences(r.Inferences)
 				st.Routes = append(st.Routes, c)
 			}
 		}

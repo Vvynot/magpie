@@ -485,6 +485,18 @@ function maskSetRow(s, sel) {
     const ssel = sa && [sa.selectionStart, sa.selectionEnd];
     wordsRedrawing = true;
     try { draw(s, keep); } finally { wordsRedrawing = false; }
+    // Opt-in, off by default: content-free summaries still work without it.
+    if (!s.hideRequestText) {
+      const r = el("div", "row pref"), who = el("div", "who"), val = el("div", "val");
+      who.append(el("div", "name", t("Compare prompt changes")),
+        el("div", "sub", t("On this computer, keep up to 1 MiB of each final request for 30 minutes to name the first changed field or message. Raw prompts and cache keys are never shown")));
+      val.append(segs([["off", t("Off")], ["on", t("On")]], s.promptDiffDetailed ? "on" : "off",
+        (on) => savePrefs({ ...keep, promptDiffDetailed: on === "on" })));
+      r.append(who, val);
+      r.id = "promptDiffDetailedRow";
+      const after = $("#hideRequestTextRow");
+      if (after) after.after(r); else $("#shareList").append(r);
+    }
     const wl = wordList("words", s.redactWords || [], t("names, codenames, hosts"), t("Masked words"), (redactWords) => savePrefs({ ...keep, redactWords }), () => prefs?.redactWords);
     const words = wordRow(t("Masked words"), t("Your own words to keep from vendors, one on each row"), wl, ...wl.tools);
     const at = $("#redactWordsAnyCaseRow");

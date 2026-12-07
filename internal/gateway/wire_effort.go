@@ -31,7 +31,8 @@ type wireAt struct {
 	set    bool
 	// tier: the service tier the try's request went out at, whichever
 	// path sent it (noteWireTier)
-	tier string
+	tier    string
+	tierSet bool
 	// model: the model id the plugin the try went to said it sent its
 	// vendor (noteWireModel)
 	model string

@@ -437,6 +437,12 @@ type Settings struct {
 	// memory, and the Routing and Gateway pages show none
 	// (gateway/request_text.go). The request archive is apart from it.
 	HideRequestText bool `json:"hideRequestText,omitempty"`
+	// PromptDiffDetailed keeps a bounded previous request body in memory
+	// so the Routing view can compare sections and name a changed field or
+	// message. It is off by default, this computer's own (KeepOwn), and
+	// always off while HideRequestText is on. Raw bodies and cache-key
+	// values are never stored or exported.
+	PromptDiffDetailed bool `json:"promptDiffDetailed,omitempty"`
 	// RequestArchive keeps each call the gateway serves — its headers and
 	// bodies both ways, secrets taken out — in the S3 bucket (or Azure Blob container) sync keeps
 	// its backup in (gateway/archive.go), for looking into a request later.
@@ -2316,6 +2322,7 @@ func (s Settings) Compact() int {
 func (s *Settings) KeepOwn(cur Settings) {
 	s.GatewayConversations = cur.GatewayConversations
 	s.GatewayKeepDays, s.GatewayKeepMB = cur.GatewayKeepDays, cur.GatewayKeepMB
+	s.PromptDiffDetailed = cur.PromptDiffDetailed
 	s.SessionReads = cur.SessionReads
 	s.UIFont, s.CodeFont, s.FallbackFont = cur.UIFont, cur.CodeFont, cur.FallbackFont
 	s.Window, s.Proxy, s.Port, s.Dock, s.DockWindow, s.Lightweight = cur.Window, cur.Proxy, cur.Port, cur.Dock, cur.DockWindow, cur.Lightweight
@@ -2471,6 +2478,15 @@ func Portable() string { return appdir.Portable() }
 // writing them in place rather than replacing their inode.
 var fileMu sync.RWMutex
 
+type saveHook struct {
+	f func(Settings)
+}
+
+// saveHooks are told of each successful save before it returns. They run
+// with fileMu held, so they must be short and must not call back into
+// settings. OnSave's stop waits for one already running.
+var saveHooks []*saveHook
+
 // writing is set while fileMu is held for a write: what a write is made
 // from is read from the disk even while a request holds what was read
 // (filememo.Hold), or a change another magpie or the user made in the
@@ -2484,6 +2500,26 @@ func lockFile() (unlock func()) {
 	return func() {
 		writing = false
 		fileMu.Unlock()
+	}
+}
+
+// OnSave calls f after each successful save, with the settings actually
+// written. stop takes f away; it returns only after a notification already
+// running returns, so a stopped hook cannot use what it captured afterward.
+// The GUI and `magpie settings` both save through settingsapi.Apply and so
+// reach the same hooks.
+func OnSave(f func(Settings)) (stop func()) {
+	e := &saveHook{f: f}
+	fileMu.Lock()
+	saveHooks = append(saveHooks, e)
+	fileMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			fileMu.Lock()
+			saveHooks = slices.DeleteFunc(slices.Clone(saveHooks), func(h *saveHook) bool { return h == e })
+			fileMu.Unlock()
+		})
 	}
 }
 
@@ -3630,6 +3666,9 @@ func saveOwn(s Settings, recording, reads bool) error {
 	// a request holding the catalog holds the settings too: it sees these
 	if catalog.Forget != nil {
 		catalog.Forget()
+	}
+	for _, h := range saveHooks {
+		h.f(s)
 	}
 	return nil
 }

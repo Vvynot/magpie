@@ -34,15 +34,25 @@ type traceJSON struct {
 
 type routeJSON struct {
 	gateway.Route
-	SessionTitle string  `json:"sessionTitle,omitempty"`
-	Cost         float64 `json:"cost"`
-	Priced       bool    `json:"priced"`
-	Unpriced     int     `json:"unpriced"`
+	SessionTitle string          `json:"sessionTitle,omitempty"`
+	Cost         float64         `json:"cost"`
+	Priced       bool            `json:"priced"`
+	Unpriced     int             `json:"unpriced"`
+	Inferences   []inferenceJSON `json:"inferences,omitempty"`
 	// Alone is what the same calls would have cost on the priciest member
 	// of the routing group it asked for (routeAlone): the stage floats up
 	// what the route saved when it is more than Cost. 0 for a route of no
 	// such group, or one not priced whole
 	Alone float64 `json:"alone,omitempty"`
+}
+
+// inferenceJSON adds the routing page's effective price to one provider
+// inference. It shadows Route.Inferences in JSON so the price travels with
+// the same usage identity the gateway recorded.
+type inferenceJSON struct {
+	gateway.InferenceUsage
+	Cost   float64 `json:"cost"`
+	Priced bool    `json:"priced"`
 }
 
 // Name polling reuses the history evidence already loaded by this view. Never
@@ -132,17 +142,50 @@ func pricedRoutes(routes []gateway.Route) []routeJSON {
 			}
 		}
 		r.LastConvs = nil // the page names no session by them
-		r.Usage = cacheCounted(r.Usage)
-		recs := make([]usage.Record, len(r.Usage))
-		for i, u := range r.Usage {
-			recs[i] = u.PricingRecord(r.Time)
-		}
-		sum := usage.Totals{Calls: len(recs), Unpriced: len(recs)}
-		if unread == nil {
-			sum = priceOf(recs)
+		var recs []usage.Record
+		var inferences []inferenceJSON
+		var sum usage.Totals
+		if len(r.Inferences) > 0 {
+			// Inference-level accounting is authoritative when present: one
+			// client request may contain a search continuation, and its two
+			// provider calls must be priced and reported separately.
+			inferences = make([]inferenceJSON, len(r.Inferences))
+			recs = make([]usage.Record, len(r.Inferences))
+			for i, inf := range r.Inferences {
+				if inf.Provider == "" {
+					inf.Provider = r.Provider
+				}
+				if inf.Model == "" {
+					inf.Model = r.Model
+				}
+				inf.RouteUsage = cacheCountedOne(inf.RouteUsage)
+				rec := inf.PricingRecord(r.Time)
+				recs[i] = rec
+				one := usage.Totals{Calls: 1, Unpriced: 1}
+				if unread == nil {
+					one = priceOf([]usage.Record{rec})
+				}
+				sum.Plus(one)
+				inferences[i] = inferenceJSON{
+					InferenceUsage: inf,
+					Cost:           one.Cost,
+					Priced: one.Calls > one.Unpriced &&
+						one.Input+one.Output+one.CacheRead+one.CacheWrite > 0,
+				}
+			}
+		} else {
+			r.Usage = cacheCounted(r.Usage)
+			recs = make([]usage.Record, len(r.Usage))
+			for i, u := range r.Usage {
+				recs[i] = u.PricingRecord(r.Time)
+			}
+			sum = usage.Totals{Calls: len(recs), Unpriced: len(recs)}
+			if unread == nil {
+				sum = priceOf(recs)
+			}
 		}
 		// Old history and calls without token counts stay unknown, not free.
-		priced := sum.Calls > sum.Unpriced && sum.Input+sum.Output > 0
+		priced := sum.Calls > sum.Unpriced && sum.Input+sum.Output+sum.CacheRead+sum.CacheWrite > 0
 		name := ""
 		if r.Agent == "codex" {
 			id := r.Session
@@ -155,7 +198,7 @@ func pricedRoutes(routes []gateway.Route) []routeJSON {
 		if priced {
 			alone = routeAlone(r.Model, recs, sum.Unpriced)
 		}
-		out = append(out, routeJSON{Route: r, SessionTitle: name, Cost: sum.Cost, Priced: priced, Unpriced: sum.Unpriced, Alone: alone})
+		out = append(out, routeJSON{Route: r, SessionTitle: name, Cost: sum.Cost, Priced: priced, Unpriced: sum.Unpriced, Inferences: inferences, Alone: alone})
 	}
 	return out
 }
@@ -317,6 +360,14 @@ func cacheCounted(us []gateway.RouteUsage) []gateway.RouteUsage {
 		return us
 	}
 	return out
+}
+
+// cacheCountedOne is cacheCounted for one inference's embedded usage.
+func cacheCountedOne(u gateway.RouteUsage) gateway.RouteUsage {
+	if cacheNotCounted(u) {
+		u.CacheUnknown = true
+	}
+	return u
 }
 
 // cacheNotCounted is whether u's vendor counted no cache for it: it said

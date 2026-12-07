@@ -276,7 +276,15 @@ func (s *Server) forwardAsSent(ctx context.Context, p provider.Provider, to prov
 	if why, ok := provider.RevokedSignIn(p.Account, req); ok {
 		return revokedReply(req, why), nil
 	}
+	traceID := s.observePromptDiff(ctx, p, to, modelOf(body), in, req, body, len(body))
+	capture := inferenceCaptureOf(ctx)
+	capture.dispatched(traceID, to, "", bodyTier(to, body))
 	sentUp(ctx, len(body), len(body))
 	res, err := p.Do(s.client, req)
+	status := 0
+	if res != nil {
+		status = res.StatusCode
+	}
+	capture.completed(traceID, status)
 	return gotDown(ctx, res), err
 }

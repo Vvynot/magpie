@@ -171,6 +171,7 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 		FetchPrivate:            []string{"nas.lan"},
 		GitHubToken:             "ghp_kept",
 		HideRequestText:         true,
+		PromptDiffDetailed:      true,
 		RequestArchive:          true,
 		RequestArchiveMaxMB:     64,
 		RequestArchiveMB:        2048,
@@ -328,19 +329,43 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 	if now.Theme != "dark" {
 		t.Fatalf("theme %q", now.Theme)
 	}
-	wv, nv, typ := reflect.ValueOf(was), reflect.ValueOf(now), reflect.TypeOf(was)
-	for i := range typ.NumField() {
-		name, _, _ := strings.Cut(typ.Field(i).Tag.Get("json"), ",")
-		if sent[name] {
-			continue
+	assertKept := func(want settings.Settings) {
+		t.Helper()
+		wv, nv, typ := reflect.ValueOf(want), reflect.ValueOf(now), reflect.TypeOf(want)
+		for i := range typ.NumField() {
+			name, _, _ := strings.Cut(typ.Field(i).Tag.Get("json"), ",")
+			if sent[name] {
+				continue
+			}
+			if typ.Field(i).Name != "PromptDiffDetailed" && wv.Field(i).IsZero() {
+				t.Errorf("%s: not sent by the Settings page; set it in this test and keep it in POST /api/settings", typ.Field(i).Name)
+				continue
+			}
+			if !reflect.DeepEqual(wv.Field(i).Interface(), nv.Field(i).Interface()) {
+				t.Errorf("%s: %v after a save of the Settings page, was %v", typ.Field(i).Name, nv.Field(i).Interface(), wv.Field(i).Interface())
+			}
 		}
-		if wv.Field(i).IsZero() {
-			t.Errorf("%s: not sent by the Settings page; set it in this test and keep it in POST /api/settings", typ.Field(i).Name)
-			continue
-		}
-		if !reflect.DeepEqual(wv.Field(i).Interface(), nv.Field(i).Interface()) {
-			t.Errorf("%s: %v after a save of the Settings page, was %v", typ.Field(i).Name, nv.Field(i).Interface(), wv.Field(i).Interface())
-		}
+	}
+	// Show request content off clears Detailed Prompt Diff, even when an older
+	// or hand-edited settings file had both on.
+	firstWant := was
+	firstWant.PromptDiffDetailed = false
+	assertKept(firstWant)
+
+	// Detailed Prompt Diff is not in prefsKeep. With request content shown, a
+	// theme-only save from the same page must keep it.
+	was.HideRequestText, was.PromptDiffDetailed = false, true
+	if err := settings.Save(was); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	Handler(nil, nil).ServeHTTP(rec, httptest.NewRequest("POST", "/api/settings", strings.NewReader(`{"theme":"dark"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	now = settings.Load()
+	if now.HideRequestText || !now.PromptDiffDetailed {
+		t.Fatalf("after a theme-only save: hide request text %v, detailed Prompt Diff %v", now.HideRequestText, now.PromptDiffDetailed)
 	}
 }
 

@@ -40,7 +40,7 @@ var Keys = []string{
 	"proxy", "pluginProxy", "updateProxy", "updateSource",
 	// privacy
 	"redact", "redactPersonal", "redactKinds", "redactWords", "redactWordsAnyCase", "redactWordsWhole", "redactShape",
-	"hideRequestText", "noStats", "noUsageStats", "otel", "gatewayKeepDays", "gatewayKeepMB",
+	"hideRequestText", "promptDiffDetailed", "noStats", "noUsageStats", "otel", "gatewayKeepDays", "gatewayKeepMB",
 	// warm-ups and check-ins
 	"codexWarmup", "claudeWarmup", "codexWarmAt", "claudeWarmAt", "codexWarmAts", "claudeWarmAts",
 	"workbuddyCheckin", "traeCheckin", "minimaxCheckin", "qoderCheckin", "checkinAt",
@@ -227,6 +227,15 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	// nor whether request content is shown (llxth1 on X)
 	if _, sent := fields["hideRequestText"]; !sent {
 		in.HideRequestText = cur.HideRequestText
+	}
+	// Detailed Prompt Diff is this computer's own consent. Pages from
+	// before it keep the current value; Show request content off clears it
+	// rather than leaving a hidden opt-in that could return later.
+	if _, sent := fields["promptDiffDetailed"]; !sent {
+		in.PromptDiffDetailed = cur.PromptDiffDetailed
+	}
+	if in.HideRequestText {
+		in.PromptDiffDetailed = false
 	}
 	// nor whether a key goes as a made-up one of its form
 	if _, sent := fields["redactShape"]; !sent {

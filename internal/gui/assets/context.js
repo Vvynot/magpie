@@ -90,14 +90,25 @@
 
   const health = (fill) => fill < 0.75 ? ["ok", "Healthy"] : fill < 0.9 ? ["warn", "Filling up"] : ["bad", "Near full"];
 
-  // the cache a route's vendor read: its last answer's usage
-  function cacheOf(r) {
-    const u = r?.usage?.[r.usage.length - 1];
+  function cacheOfUsage(u) {
     // a vendor that counts no cache has none to show, not 0% (#3464)
     if (!u || u.cache_unknown) return null;
     const total = (u.in || 0) + (u.cache_read || 0) + (u.cache_write || 0);
     if (!total) return null;
     return { read: u.cache_read || 0, total };
+  }
+  // the cache a route's vendor read. New histories identify the final
+  // provider inference, including after a search continuation or retry.
+  // Older histories keep their last recorded usage and are marked legacy.
+  function cacheOf(r) {
+    const us = r?.inferences || [];
+    if (us.length) {
+      const final = [...us].reverse().find((u) => u.role === "final");
+      const cache = cacheOfUsage(final);
+      return cache && { ...cache, scope: "final" };
+    }
+    const legacy = cacheOfUsage(r?.usage?.at(-1));
+    return legacy && { ...legacy, scope: "legacy" };
   }
 
   // the cells of the grid, each the part and item it shows; a window
@@ -843,14 +854,14 @@
         // 命中). Nothing to show is said in words, with no bar
         const shown = known || (live ? lastCache : null);
         const c = el("div", "ctx-stat ctx-cache" + (known ? "" : shown ? " was" : " none"));
-        c.append(el("div", "ctx-k", t("Prompt cache")));
+        c.append(el("div", "ctx-k", t(known?.scope === "final" ? "Prompt cache · final inference" : "Prompt cache")));
         const cb = el("div", "ctx-big");
         cb.append(Object.assign(el("b", "", shown ? hitPct(shown.read / shown.total) : "—"), { title: hitTip(shown?.read, shown?.total) }), el("span", "", t("hit")));
         const bar = el("div", "ctx-bar");
         const fillBar = el("i");
         fillBar.style.width = (shown ? (shown.read / shown.total) * 100 : 0).toFixed(1) + "%";
         bar.append(fillBar);
-        c.append(cb, bar, el("div", "ctx-sub", known ? t("{cached} cached · {fresh} new", { cached: fmtK(known.read), fresh: fmtK(known.total - known.read) })
+        c.append(cb, bar, el("div", "ctx-sub", known ? t(known.scope === "final" ? "Final inference · {cached} cached · {fresh} new" : "{cached} cached · {fresh} new", { cached: fmtK(known.read), fresh: fmtK(known.total - known.read) })
           : shown ? t("The last request's · this one is on its way")
           : live ? t("Read once the vendor answers") : t("The vendor didn't say")));
         top.append(c);

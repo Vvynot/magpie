@@ -68,8 +68,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.deepEqual(got, ["100.00%", "0.00%", "60.00%", "99.40%", "99.95%", "99.99%", "0.30%", "0.04%", "0.01%", "87.30%", "99.99%"]);
       // the exact share on hover
       const title = await rows.nth(0).locator(".cache-hit").getAttribute("title");
-      const tip = await page.evaluate(() => t("{a} of {b} prompt tokens read from the cache: {p}", { a: ledNum(77200), b: ledNum(77500), p: +(100 * 77200 / 77500).toFixed(6) + "%" }));
-      assert(title.startsWith(tip), title);
+      const counts = await page.evaluate(() => [ledNum(77200), ledNum(77500), +(100 * 77200 / 77500).toFixed(6) + "%"]);
+      const legacy = await page.evaluate(() => t("This older history has only a request total, so it is not labelled as one inference"));
+      for (const part of counts) assert(title.includes(part), title);
+      assert(title.includes(legacy), title);
       assert.deepEqual(errors, []);
     });
   }

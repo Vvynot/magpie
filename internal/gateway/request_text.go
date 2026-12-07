@@ -55,4 +55,5 @@ func (s *Server) forgetRequestText() {
 	s.mu.Lock()
 	s.forgetRingText()
 	s.mu.Unlock()
+	s.promptDiff.invalidateDetails()
 }

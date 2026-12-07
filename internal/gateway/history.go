@@ -143,6 +143,7 @@ var historyClock = time.Now
 func saveRoute(r Route) {
 	r.Seq = 0
 	r.LastConvs = nil // a live request's, named by its reply once done
+	r.Inferences = cloneInferences(r.Inferences)
 	b, err := json.Marshal(r)
 	if err != nil {
 		return

@@ -159,6 +159,9 @@ function routingPage(part) {
   const log = el("div", "rt-log");
   const logHead = el("div", "rt-log-head");
   const steps = el("ol", "rt-steps");
+  // provider inference accounting: every outbound request and its own usage
+  const infLedger = el("section", "rt-inf-ledger");
+  infLedger.hidden = true;
   // what the request's prompt held: its context window (context.js)
   const ctxBox = el("div", "rt-ctx");
   // each session's context window, under the card, while several send at
@@ -168,7 +171,7 @@ function routingPage(part) {
   // the request's own request and response, opened from its head
   const bodies = el("div", "rt-bodies");
   bodies.hidden = true;
-  log.append(logHead, steps, bodies, ctxBox, ctxSess);
+  log.append(logHead, steps, infLedger, bodies, ctxBox, ctxSess);
   const off = el("div", "none rt-off");
   // over the stage while a replay plays: the time it is replaying, which
   // requests are in flight then, and where it is among them
@@ -669,7 +672,7 @@ function routingPage(part) {
     if (think && ft && (r.out - think) * (ft - ttft) > 20 * think * tail) return null;
     return { n, w };
   }
-  const reasoningOf = (r) => r.reasoning ?? (r.usage?.length ? r.usage[r.usage.length - 1].reasoning || 0 : 0);
+  const reasoningOf = (r) => r.reasoning ?? (usageOfRequest(r).at(-1)?.reasoning || 0);
   const speedOf = (r, ms = r.ms, ttft = r.ttft, firstText = r.firstText, flow = r.flow, firstReasoning = r.firstReasoning, reasoningHidden = r.reasoningHidden) => {
     const d = decodeOf(r, ms, ttft, firstText, flow, firstReasoning, reasoningHidden);
     return d ? d.n / (d.w / 1000) : 0;
@@ -703,6 +706,27 @@ function routingPage(part) {
         : t("At least: {n} output tokens in {ms}, from the request to its last token, the wait for the first one counted too", { n: ledNum(f.n), ms: took(f.w) }),
     };
   }
+  function cacheOfUsage(u) {
+    if (!u || u.cache_unknown) return null;
+    const total = (u.in || 0) + (u.cache_read || 0) + (u.cache_write || 0);
+    return total ? { read: u.cache_read || 0, total } : null;
+  }
+  // usageOfRequest is every billed provider inference when the gateway
+  // recorded them separately, else the legacy aggregate. A provider retry
+  // or a search continuation is its own entry, never derived from tries.
+  function usageOfRequest(r) {
+    return r.inferences?.length ? r.inferences : r.usage || [];
+  }
+  // finalInferenceOf identifies the last successful provider inference
+  // whose reply reached the client. Old histories never get a synthetic
+  // one: they keep their aggregate-only treatment.
+  function finalInferenceOf(r) {
+    return [...(r.inferences || [])].reverse().find((u) => u.role === "final") || null;
+  }
+  function finalCacheOf(r) {
+    if (r.inferences?.length) return cacheOfUsage(finalInferenceOf(r));
+    return cacheOfUsage(r.usage?.at(-1));
+  }
   function promptOf(r) {
     let prompt = 0, read = 0;
     // Input excludes both cache tiers. Include writes in the denominator,
@@ -710,7 +734,7 @@ function routingPage(part) {
     // without the tiers cannot tell a hit rate, even when it has tokens.
     // A vendor that counts no cache tokens (cache_unknown: Kiro tells
     // credits only) has no hit rate, not 0%.
-    for (const u of r.usage || []) {
+    for (const u of usageOfRequest(r)) {
       if (u.cache_unknown) continue;
       read += u.cache_read || 0;
       prompt += (u.in || 0) + (u.cache_read || 0) + (u.cache_write || 0);
@@ -720,9 +744,10 @@ function routingPage(part) {
   function tokenBreakdown(rs) {
     let input = 0, output = 0, read = 0, write = 0, recorded = 0;
     for (const r of rs) {
-      if (!r.usage?.length) continue;
+      const us = usageOfRequest(r);
+      if (!us.length) continue;
       recorded++;
-      for (const u of r.usage) {
+      for (const u of us) {
         input += u.in || 0; output += u.out || 0;
         read += u.cache_read || 0; write += u.cache_write || 0;
       }
@@ -733,7 +758,18 @@ function routingPage(part) {
     const lines = [t("Token breakdown"), ...[["Input (uncached)", input], ["Output", output], ["Cache read", read], ["Cache write", write]]
       .map(([label, n]) => t(label) + ": " + ledNum(n))];
     if (rs.some((r) => r.tries.length > 1)) lines.push(t("Includes token usage from billable retries; the row totals show the final attempts"));
+    if (rs.some((r) => r.inferences?.length > 1)) lines.push(t("Each provider inference is listed separately; the row totals include every one"));
     if (recorded < rs.length) lines.push(t("Breakdown available for {n} of {total} requests", { n: recorded, total: rs.length }));
+    return lines.join("\n");
+  }
+  function cacheScopeTip(r) {
+    const { prompt, read } = promptOf(r);
+    const lines = [];
+    if (prompt) lines.push(t("Client request total") + ": " + hitTip(read, prompt));
+    const final = finalInferenceOf(r), fc = cacheOfUsage(final);
+    if (fc) lines.push(t("Final inference usage") + ": " + hitTip(fc.read, fc.total));
+    else if (r.inferences?.length) lines.push(t("Final inference cache was not identified"));
+    else if (prompt) lines.push(t("This older history has only a request total, so it is not labelled as one inference"));
     return lines.join("\n");
   }
   function requestMetrics(r, how) {
@@ -747,7 +783,7 @@ function routingPage(part) {
       ttft: ["ttft", "First token", r.done && r.ttft ? took(r.ttft) : "—", t("First token")],
       tokens: ["tokens", "Tokens", r.tokens ? tokens(r.tokens) : "—", tokenBreakdown([r])],
       cache: ["cache-hit", "Cache", prompt ? hitPct(read / prompt) : "—",
-        tipLines(hitTip(read, prompt), t("Cache hit rate") + ": " + t("The share of the prompt read from the cache"))],
+        tipLines(t("Cache hit rate") + ": " + t("The share of the prompt read from the cache"), cacheScopeTip(r))],
       speed: ["speed", "Speed", speed ? speed.text : "—", speed?.title ||
         t("All output tokens the vendor counted, reasoning and tool calls included, a second from the first output to the end, over the streamed replies") + ". " + t("A reply whose stream didn't show its reasoning being written is timed from when its request went out")],
       cost: ["cost", "Cost", routeCost(r), [r.priced ? costNote() : routeCredits([r]) ? "" : t("No known price or token counts for this request"), routeCredits([r]) ? creditsNote() : ""].filter(Boolean).join("\n")],
@@ -1836,13 +1872,13 @@ function routingPage(part) {
       const model = w ? (tr.auto?.length ? `${w.model} → ${tr.auto[tr.auto.length - 1].model}` : w.model) : tr.model || "";
       box.append(el("b", "who", w ? who(w) : idShown(tr.id)), el("span", "mdl", model || ""), el("span", "effort-of", tr.effort || ""));
       const v = speedOf(r, tr.ms, tr.ttft, tr.firstText, tr.flow, tr.firstReasoning || 0, tr.reasoningHidden || false);
-      const { prompt, read } = promptOf(r);
+      const cache = finalCacheOf(r);
       for (const [value, label] of [
         [tr.ms ? took(tr.ms) : "", "Duration"],
         [r.tokens ? tokens(r.tokens) : "", "Tokens"],
         [tr.ttft ? took(tr.ttft) : "", "First token"],
         [v ? t("{n} tok/s", { n: Math.round(v) }) : "", "Speed"],
-        [prompt ? hitPct(read / prompt) : "", "Cache"],
+        [cache ? hitPct(cache.read / cache.total) : "", "Cache"],
       ]) {
         const f = el("span", "fig" + (value ? "" : " none"));
         // the number large, its unit beside it small: "40 tok/s"
@@ -1850,7 +1886,10 @@ function routingPage(part) {
         if (m) b.append(m[1], el("small", "", " " + m[2]));
         else b.textContent = value || "—";
         // a hit rate's exact share on hover
-        if (value && label === "Cache") f.title = hitTip(read, prompt);
+        if (value && label === "Cache") {
+          f.title = hitTip(cache.read, cache.total) + "\n" +
+            t(r.inferences?.length ? "Final inference cache rate: {p}" : "Older history: the last recorded usage", { p: hitPct(cache.read / cache.total) });
+        }
         f.append(b, el("span", "", t(label)));
         box.append(f);
       }
@@ -4099,7 +4138,7 @@ function routingPage(part) {
 
   // the log is drawn again only when what it says changes: it is asked to
   // on every trace update (#308)
-  let logR = null, headKey = "", stepsKey = "", stepsFor = "";
+  let logR = null, headKey = "", stepsKey = "", stepsFor = "", infKey = "";
   let bodiesFor = 0, bodiesKey = ""; // the request opened to its bodies (renderBodies)
   function renderLog() {
     const r = logR = pinned || cur;
@@ -4141,6 +4180,7 @@ function routingPage(part) {
       }
     }
     renderSteps(r);
+    renderInferences(r);
     holdStory();
     renderBodies(r);
     renderCtx(r);
@@ -4326,7 +4366,7 @@ function routingPage(part) {
     // the session by its name where it has one (tjhhhh), else its id
     const named = sessionName(r), sess = named || groupSession(r) || r.conv || "";
     const cut = named ? 28 : 14;
-    const key = JSON.stringify([document.documentElement.lang, ctxFor, r.id, r.done, r.prompt.tokens, r.prompt.counted, r.prompt.window, r.usage?.length, series?.map((x) => x.id + ":" + x.tokens).join(), sess]);
+    const key = JSON.stringify([document.documentElement.lang, ctxFor, r.id, r.done, r.prompt.tokens, r.prompt.counted, r.prompt.window, usageOfRequest(r).length, series?.map((x) => x.id + ":" + x.tokens).join(), sess]);
     if (key === ctxKey) return;
     ctxKey = key;
     const still = ctxShown === r.id;
@@ -4335,7 +4375,7 @@ function routingPage(part) {
     const draw = card?.ctxUpdate && (still || !pinned) ? card.ctxUpdate : (r, o) => ctxBox.replaceChildren(window.ctxCard(r, o));
     // the session's last answered request before this one, with usage:
     // its cache stands for a request under way's till that one is read
-    const prev = !r.done && series ? sessionReqs.filter((x) => same(x) && x.done && x.id < r.id && x.usage?.length).sort((a, b) => b.id - a.id)[0] : null;
+    const prev = !r.done && series ? sessionReqs.filter((x) => same(x) && x.done && x.id < r.id && usageOfRequest(x).length).sort((a, b) => b.id - a.id)[0] : null;
     draw(r, {
       still, series, tab: ctxTab, place: "routing", foldable: true,
       session: sk || r.conv || series?.[0]?.id, prev,
@@ -4565,6 +4605,144 @@ function routingPage(part) {
       return li;
     }));
     keptIcons = null;
+  }
+
+  // renderInferences tells the provider calls behind one client request:
+  // each outbound request has its own usage and estimate. Search
+  // continuations are named apart from retries, and the final call's cache
+  // rate sits beside the client request's total rather than replacing it.
+  function inferenceRole(role) {
+    const english = document.documentElement.lang === "en";
+    return role === "retry" ? (english ? "Retry" : t("Inference role: retry"))
+      : role === "continuation" ? t("Search continuation")
+      : role === "final" ? (english ? "Final" : t("Inference role: final"))
+      : (english ? "Inference" : t("Inference role: generic"));
+  }
+  function inferenceRoleTip(role) {
+    return role === "retry" ? t("A provider request sent again after an earlier attempt failed.")
+      : role === "continuation" ? t("A model call after a tool search result in the same client request. It is not a retry.")
+      : role === "final" ? t("The last provider request whose reply reached the client.")
+      : t("One request sent to a provider.");
+  }
+  function inferenceRate(label, cache) {
+    const box = el("div", "rt-inf-rate");
+    box.append(el("span", "k", label), el("b", "v", cache ? hitPct(cache.read / cache.total) : "—"));
+    if (cache) box.title = hitTip(cache.read, cache.total);
+    return box;
+  }
+  function inferenceCost(u, r) {
+    const parts = [];
+    if (u.priced) parts.push(fmtCost({ cost: u.cost || 0, unpriced: 0 }, u.provider || r.provider));
+    if (u.credits != null) parts.push(ledCredits({ credits: u.credits, credited: 1 })?.textContent);
+    return parts.filter(Boolean).join(" · ") || t("Unknown inference cost");
+  }
+  function promptDiffLimit(structure) {
+    switch (structure) {
+      case "bounded": return t("The byte comparison is limited to the retained request prefix");
+      case "unsupported-encoding": return t("The request structure could not be compared at this wire encoding");
+      case "invalid-json": return t("The request structure could not be parsed");
+      case "unavailable": return t("The detailed request comparison was unavailable");
+      case "not-compared": return t("No previous request was available for this comparison");
+      case "captured": return t("This request was captured without a comparable previous request");
+      default: return "";
+    }
+  }
+  function promptDiffField(field) {
+    if (["system", "instructions", "systemInstruction", "system_instruction"].includes(field)) return t("system field");
+    if (field === "tools") return t("tools field");
+    if (["messages", "input", "contents"].includes(field) || field.startsWith("messages.")) return t("message field");
+    if (field === "prompt_cache_key") return t("prompt cache key field");
+    if (field === "model") return t("model field name");
+    return t("request field");
+  }
+  function renderInferences(r) {
+    const us = r.inferences || [];
+    infLedger.hidden = !us.length;
+    if (!us.length) {
+      if (infKey) { infKey = ""; infLedger.replaceChildren(); }
+      return;
+    }
+    const total = promptOf(r), final = finalInferenceOf(r);
+    const key = JSON.stringify([document.documentElement.lang, r.id, total, final?.index,
+      us.map((u) => [u.index, u.role, u.protocol, u.model, u.in, u.cache_read, u.cache_write,
+        u.out, u.cache_unknown, u.priced, u.cost, u.credits, u.diff])]);
+    if (key === infKey) return;
+    infKey = key;
+    infLedger.setAttribute("aria-label", t("Provider inference ledger"));
+
+    const head = el("div", "rt-inf-head");
+    const title = el("div", "rt-inf-title");
+    title.append(el("b", "", t("Provider inference ledger")),
+      el("span", "", t("One row for each request actually sent to a provider")));
+    const rates = el("div", "rt-inf-rates");
+    rates.append(
+      inferenceRate(t("Final inference cache"), final ? cacheOfUsage(final) : null),
+      inferenceRate(t("Client request total cache"), total.prompt ? { read: total.read, total: total.prompt } : null),
+    );
+    head.append(title, rates);
+
+    const rows = us.map((u) => {
+      const row = el("div", "rt-inf-row " + (u.role || "inference"));
+      const identity = el("div", "rt-inf-identity");
+      const badge = el("span", "rt-inf-role", inferenceRole(u.role));
+      badge.title = inferenceRoleTip(u.role);
+      identity.append(el("b", "rt-inf-index", "#" + (u.index || "–")), badge,
+        el("code", "", [u.provider, u.protocol, u.model || r.model].filter(Boolean).join(" · ")));
+      if (u.try) identity.append(el("span", "rt-inf-try", t("try {n}", { n: u.try })));
+      if (u.effort) identity.append(el("span", "rt-inf-effort", u.effort));
+      if (u.status) identity.append(el("span", "rt-inf-status", "HTTP " + u.status));
+
+      const usage = el("div", "rt-inf-usage");
+      const cache = cacheOfUsage(u);
+      for (const [label, value] of [
+        [t("Inference input"), u.in || 0],
+        [t("Inference cache read"), u.cache_read || 0],
+        [t("Inference cache write"), u.cache_write || 0],
+        [t("Inference output"), u.out || 0],
+      ]) usage.append(el("span", "", label + " " + ledNum(value)));
+      usage.append(el("span", "", t("Inference cache hit") + " " + (cache ? hitPct(cache.read / cache.total) : "—")));
+      const cost = el("span", "rt-inf-cost");
+      cost.textContent = inferenceCost(u, r);
+      cost.title = [u.priced ? costNote() : "", u.credits != null ? creditsNote() : ""].filter(Boolean).join("\n") ||
+        t("No known effective price for this inference");
+      usage.append(cost);
+      row.append(identity, usage);
+
+      if (u.diff) {
+        const d = u.diff, bits = [];
+        if (d.against) bits.push(t("Compared with inference #{n}", { n: d.against }));
+        if (d.totalBytes) bits.push(t("{n} outbound bytes", { n: ledNum(d.totalBytes) }));
+        if ((d.against || d.structure === "compared" || d.structure === "bounded") && Number.isFinite(d.byteLcp)) {
+          bits.push(t(d.byteLcpLowerBound ? "At least {n} byte common prefix" : "{n} byte common prefix", { n: ledNum(d.byteLcp) }));
+        }
+        if (d.structure === "captured" || d.structure === "compared") {
+          bits.push(t("System prompt") + " " + ledNum(d.systemBytes || 0) + " B",
+            t("Tools") + " " + ledNum(d.toolsBytes || 0) + " B",
+            t("Messages") + " " + ledNum(d.messagesBytes || 0) + " B");
+        }
+        if (d.firstDifferenceField) {
+          const at = Number.isFinite(d.firstDifferenceByte) ? t(" at byte {n}", { n: ledNum(d.firstDifferenceByte) }) : "";
+          const msg = d.firstDifferenceMessage ? t(", message {n}", { n: d.firstDifferenceMessage }) : "";
+          bits.push(t("First change: {field}{at}{message}", { field: promptDiffField(d.firstDifferenceField), at, message: msg }));
+        } else if (d.byteLcpExact && d.encoding === "identity" &&
+          d.totalBytes && d.byteLcp === d.totalBytes) bits.push(t("Outbound prompt unchanged"));
+        if (d.encoding && d.encoding !== "identity") bits.push(t("Wire encoding: {encoding}", { encoding: d.encoding }));
+        bits.push(d.promptCacheKeyPresent ? t("Prompt cache key present") : t("No prompt cache key"));
+        const limit = promptDiffLimit(d.structure);
+        if (limit) bits.push(limit);
+        const diff = el("div", "rt-inf-diff");
+        diff.title = [
+          [t("System prompt"), d.systemFingerprint],
+          [t("Tools"), d.toolsFingerprint],
+          [t("Messages"), d.messagesFingerprint],
+          [t("prompt cache key field"), d.promptCacheKeyFingerprint],
+        ].filter(([, fingerprint]) => fingerprint).map(([label, fingerprint]) => label + ": " + fingerprint).join("\n");
+        diff.append(...bits.map((x) => el("span", "", x)));
+        row.append(diff);
+      }
+      return row;
+    });
+    infLedger.replaceChildren(head, ...rows);
   }
 
   // fallbackWanted is the provider a request ended on, when it ended on
@@ -5115,7 +5293,7 @@ function routingPage(part) {
   // Discord): "" when no reply said any
   function routeCredits(rs) {
     let n = 0, said = 0;
-    for (const r of rs) for (const u of r.usage || []) if (u.credits != null) { n += u.credits; said++; }
+    for (const r of rs) for (const u of usageOfRequest(r)) if (u.credits != null) { n += u.credits; said++; }
     return said ? ledCredits({ credits: n, credited: said }).textContent : "";
   }
   const creditsNote = () => t("What it cost in its plan's credits, as the reply said");

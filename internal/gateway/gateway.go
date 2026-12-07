@@ -619,13 +619,17 @@ type Call struct {
 	Error string `json:"error,omitempty"`
 	// Canceled: the agent canceled the call before it was answered
 	// (usage.CanceledBy), which the page shows as no failure
-	Canceled          bool   `json:"canceled,omitempty"`
-	Fallback          string `json:"fallback,omitempty"` // providers that failed first, and why
-	Usage             Usage  `json:"usage"`
-	RequestBody       string `json:"requestBody,omitempty"`
-	ResponseBody      string `json:"responseBody,omitempty"`
-	RequestTruncated  bool   `json:"requestTruncated,omitempty"`
-	ResponseTruncated bool   `json:"responseTruncated,omitempty"`
+	Canceled bool   `json:"canceled,omitempty"`
+	Fallback string `json:"fallback,omitempty"` // providers that failed first, and why
+	Usage    Usage  `json:"usage"`
+	// PromptDiffs are the safe, final-outbound summaries for every
+	// provider attempt in this client request. The routing trace binds
+	// them to InferenceUsage after accounting is known.
+	PromptDiffs       []PromptDiffSummary `json:"promptDiffs,omitempty"`
+	RequestBody       string              `json:"requestBody,omitempty"`
+	ResponseBody      string              `json:"responseBody,omitempty"`
+	RequestTruncated  bool                `json:"requestTruncated,omitempty"`
+	ResponseTruncated bool                `json:"responseTruncated,omitempty"`
 	// Archive: "<date>/<id>", where the request archive keeps the call,
 	// when it was on (archive.go); wire what it keeps besides
 	Archive string `json:"archive,omitempty"`
@@ -691,6 +695,7 @@ type Server struct {
 	browser      browserRelay
 	debug        bool
 	trace        trace // what routing did with each request, for the Gateway view
+	promptDiff   promptDiffStore
 	titlePrompts titlePrompts
 	// compactFails are the summaries each Codex conversation failed to
 	// get in a row, for a compaction that keeps failing to stop being
@@ -1018,6 +1023,9 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	s.lnMu.Unlock()
 	recordListening(ln.Addr())
 	defer forgetListening()
+	// Detailed Prompt Diff is process-local: ending the gateway releases
+	// every retained body and its cleanup timer.
+	defer s.promptDiff.forgetAll()
 	// the keys out of credit a magpie before this one rested go on
 	// resting, and climb on from their rung (rest_store.go)
 	loadRests()
@@ -1068,6 +1076,11 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	var bg loops
 	freshCtx, stopFresh := context.WithCancel(ctx)
 	defer stopFresh()
+	// a successful settings save clears detailed Prompt Diff bodies at
+	// once, through the same callback for the window and the CLI
+	stopPromptDiffSave := settings.OnSave(s.promptDiffSettingsSaved)
+	defer stopPromptDiffSave()
+	bg.Go("followPromptDiffSettings", func() { s.followPromptDiffSettings(freshCtx) })
 	// what another process writes to them is seen at once, not on the
 	// loops' next look (#3185)
 	rt, watched := pluginrt.Path(), []string{settings.Path(), provider.Path(), plugin.ListPath(), plugin.ToolsPath(), access.Path()}
@@ -3143,6 +3156,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// the agent's request as it came, for the first serve alone: magpie's
 	// own asks in its name go as magpie makes them (plugin_as_sent.go)
 	r = takeAsSent(r)
+	// Detailed Prompt Diff retains prompt bytes only for an authenticated
+	// gateway key or a direct call from this computer. The decision travels
+	// with every follow-up and provider retry of this client route.
+	r = r.WithContext(withPromptDiffCaller(r.Context(), r))
 	// magpie's own ask made while serving an agent's request — a search,
 	// an image description, a classifier asked through chat — is held to
 	// the accounts magpie's own requests are set to, not the agent's
@@ -4390,6 +4407,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	var other *Try                          // the first failure that wasn't an allowance run out
 	var resort *Try                         // the failure that had the members roomy left out asked after all
 	var forbade []forbidden                 // the plain 403s and 5xx rested so far (forbiddenAlike)
+	var inferences []InferenceUsage         // raw provider requests, before route totals fold them
 	sameRefusal := false                    // the last try's 5xx was a mate's word for word: the request's
 	autoReset := resetFirst != nil          // a Codex or Claude reset looked at, once a request
 	creditsAsked := map[string]bool{}       // Codex accounts asked again onto their credits, once each (creditsAgain)
@@ -5304,9 +5322,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			}
 		}
 		window := windowOf(c.p, c.model) // as the route's end reads it
+		tryNumber := 0
 		s.trace.update(tr, func(t *Route) {
 			t.imageProvider = c.p.ID
 			t.Tries = append(t.Tries, Try{ID: c.rest, Model: c.model, Effort: sent, Picked: picked, Fixed: fixed, RuleEffort: ruled, MappedFrom: mappedFrom, Fast: fast, Start: began})
+			tryNumber = len(t.Tries)
 			t.window = window
 			if t.Prompt != nil && !t.Done {
 				t.Prompt = livePrompt(t.Prompt, window)
@@ -5317,7 +5337,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		var heldBack time.Time  // when the first of those held out of their allowance is back
 		var queued int64        // ms it waited for a slot of its key's or account's
 		var laneErr error       // turned away by its key's or account's queue
-		at := &wireAt{}         // the level a translated request was built at
+		var inference *inferenceCapture
+		at := &wireAt{} // the level a translated request was built at
 		// the models Copilot's Auto picked for it, where from, and which
 		// were refused (#256)
 		autoPicked := func() []provider.AutoPick { return nil }
@@ -5530,6 +5551,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				laneErr = err
 			}
 			if err == nil {
+				inference = newInferenceCapture(c.p, from, c.model, sent)
+				ctx = withInferenceCapture(ctx, inference)
 				if queued > 0 {
 					s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1].Queued = queued })
 				}
@@ -5675,14 +5698,31 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			wentAt = at.effort
 		}
 		wentTier = at.tier
+		tierKnown := at.tierSet
 		if t, ok := hw.sentThere(); ok && c.p.IsRemoteMagpie() {
 			// the tier the remote magpie sent its vendor (stampTier)
-			wentTier = t
+			wentTier, tierKnown = t, true
 		}
 		ended = time.Now()
 		try := Try{ID: c.rest, Model: c.model, Effort: wentAt, Picked: picked, Fixed: fixed, RuleEffort: ruled, MappedFrom: mappedFrom, Fast: fast, Start: began, Done: true, Status: call.Status, Millis: ended.Sub(began).Milliseconds(), Error: call.Error, Queued: queued,
 			Served: call.Usage.Served, Upstream: call.Usage.Upstream, Counted: call.Usage.Counted, Pin: c.p.ClinePassAsked(c.model), Tier: wentTier, TierServed: call.Usage.Tier, Auto: autoPicked(),
 			Net: nt.timing(began, queued), SentBy: sentBy(c.p)}
+		if inference != nil {
+			inference.recordUsage(call.Usage, wentAt)
+			if tierKnown {
+				inference.recordSentTier(wentTier)
+			}
+		}
+		recorded := inference.snapshot()
+		for i := range recorded {
+			recorded[i].Index = len(inferences) + i + 1
+			recorded[i].Try = tryNumber
+			recorded[i].Provider = c.p.ID
+			recorded[i].Model = c.model
+			recorded[i].ProviderKeyID = providerKeyID
+			recorded[i].Effort = effortOr(recorded[i].Effort, wentAt)
+		}
+		inferences = append(inferences, recorded...)
 		if resetFirst != nil {
 			// the reset spent for it before it was asked
 			try.Reset, resetFirst = resetFirst, nil
@@ -7119,6 +7159,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	}
 	call.Usage.ResponseID = clientResponseID
 	finishCapture()
+	call.PromptDiffs = s.takePromptDiffs(tr.ID)
+	bindPromptDiffs(inferences, call.PromptDiffs)
 	// a reply the vendor gave that is no use to its caller all the same —
 	// a title request answered with no title (#743) — is in the Routing
 	// and Usage views with why
@@ -7134,8 +7176,24 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		window = windowOf(lastTried, model)
 	}
 	tries := 0 // the request's tries, as its route lists them
+	if len(inferences) > 0 {
+		for i := range inferences {
+			if i > 0 && inferences[i].Try != inferences[i-1].Try {
+				inferences[i].Role = InferenceRetry
+			}
+		}
+		if call.Status >= http.StatusOK && call.Status < http.StatusMultipleChoices && call.Error == "" {
+			for i := len(inferences) - 1; i >= 0; i-- {
+				if inferences[i].Status >= http.StatusOK && inferences[i].Status < http.StatusMultipleChoices {
+					inferences[i].Role = InferenceFinal
+					break
+				}
+			}
+		}
+	}
 	s.trace.update(tr, func(t *Route) {
 		t.Done, t.Status, t.Error, t.Millis = true, call.Status, call.Error, call.Millis
+		t.Inferences = cloneInferences(inferences)
 		// the id the agent reads beside the reply, so the session that
 		// keeps it can be found after the fact (dsh's replays)
 		t.ResponseID = call.Usage.ResponseID
@@ -7470,6 +7528,9 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, from provider.P
 		relay, ownAPI = true, false
 	}
 	if relay {
+		if capture := inferenceCaptureOf(r.Context()); capture != nil {
+			capture.setTarget(from, requestEffort(from, body))
+		}
 		call.To = from
 		// a web search magpie ran for the model, replayed to a provider
 		// that runs none: left out, as a translation leaves it, since the
@@ -7524,6 +7585,9 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, from provider.P
 		return writePrevNotFound(w, id)
 	}
 	call.To = to[0]
+	if capture := inferenceCaptureOf(r.Context()); capture != nil {
+		capture.setTarget(to[0], requestEffort(from, body))
+	}
 	return s.translate(w, r, p, from, to[0], model, body, &call.Usage)
 }
 
@@ -7757,6 +7821,7 @@ func (s *Server) forward(ctx context.Context, p provider.Provider, to provider.P
 func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provider.Protocol, path string, body []byte, in http.Header) (*http.Response, error) {
 	reqCtx := ctx
 	ctx = s.metered(p.Via(ctx), p, "")
+	wireModel := modelOf(body)
 	body = deepseekToolPatterns(p, to, body)
 	body = grokToolPatterns(p, to, body)
 	body = deepseekTokenField(p, to, body)
@@ -8165,23 +8230,33 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 		// (opencode_gzip.go; CorrectRoad on X)
 		sent = provider.OpenCodeCompressed(req, body)
 	}
-	// the bytes go on the wire whether the vendor answers or not, counted
-	// for the request's ledger row (#4456)
-	sentUp(ctx, sent, len(body))
-	// a request asked again in the same ask (RetryOneAuth and the others
-	// below) goes on the wire again too, as long as it went
-	again := func(r *http.Request) (*http.Response, error) {
+	// Prompt Diff sees exactly the body shape and byte count dispatched
+	// after conversion, signing, user fields and wire encoding. Basic
+	// reports copy no body. Detailed reports read a bounded GetBody view
+	// only, so the request's own body lifecycle and retries are unchanged.
+	send := func(r *http.Request) (*http.Response, error) {
 		n := sent
 		if r.ContentLength > 0 {
 			n = int(r.ContentLength)
 		}
+		traceID := s.observePromptDiff(ctx, p, to, wireModel, in, r, body, n)
+		capture := inferenceCaptureOf(ctx)
+		capture.dispatched(traceID, to, "", bodyTier(to, body))
+		// The bytes go on the wire whether the vendor answers or not,
+		// counted for the request's ledger row (#4456).
 		sentUp(ctx, n, len(body))
 		res, err := p.Do(s.client, r)
+		status := 0
+		if res != nil {
+			status = res.StatusCode
+		}
+		capture.completed(traceID, status)
 		return gotDown(ctx, res), err
 	}
-	res, err := p.Do(s.client, req)
-	// what comes back is counted as it is read, as what went is (#4456)
-	res = gotDown(ctx, res)
+	// a request asked again in the same ask (RetryOneAuth and the others
+	// below) goes on the wire again too, as long as it went
+	again := send
+	res, err := send(req)
 	if dict != nil {
 		// a body the other magpie couldn't decode goes again whole
 		res, err = dict.after(req, res, err, again)
@@ -11729,6 +11804,9 @@ func (s *Server) translate(w http.ResponseWriter, r *http.Request, p provider.Pr
 	}
 	search := request.WebSearch && !searching(r.Context()) && canSearchFor(p) && (!searchesFor(p, to, model, request) || magpieSearches(r.Context(), p))
 	if search || request.Advisor != "" {
+		if capture := inferenceCaptureOf(r.Context()); capture != nil {
+			capture.setTarget(to, request.Effort)
+		}
 		ask := antigravityRound(w, p, s.askTranslated(p, to, model, r.Header, w.Header()))
 		if zen != nil {
 			ask = zenRound(zen.z, ask)
