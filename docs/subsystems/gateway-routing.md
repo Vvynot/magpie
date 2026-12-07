@@ -656,23 +656,25 @@ rule. This changes the trace, not the candidates' routing order.
 
 ### Inference and Prompt Diff correlation
 
-Every call to `Provider.Do` creates one `Route.Inferences` entry. The
-final-egress Prompt Diff hook creates an opaque `requestTraceId`
-immediately before that call, and the same ID appears on the inference and
-its Diff. Correlation uses this ID rather than list length, so an internal
-auth or format retry within one Try retains each dispatched request, while
-a failure before dispatch creates no inference. Usage from a completed
-round belongs to its last dispatched call; earlier failed sends keep their
-zero-token status. The service tier is read from each dispatch's final
-body, so a fallback without Flex keeps its own default tier rather than
-inheriting the refused send's tier. Only a successful final dispatch whose
-reply reaches the client is `final`. Search rounds remain `continuation`,
-and a later Try
-within the client request starts a `retry`. This is the route accounting
-for an agent request such as Codex Responses routed to an external
-provider. Native Codex and subscription paths keep their existing bridge,
-eligibility, and authentication rules; this ledger does not bypass or
-change them. See [`trace.go`](../../internal/gateway/trace.go),
+Every model request dispatched by the routing loop through `Provider.Do`
+creates one `Route.Inferences` entry. Auxiliary provider HTTP calls, such
+as WorkBuddy's search endpoint, produce no inference or Diff row. For each
+model dispatch, the final-egress Prompt Diff hook creates an opaque
+`requestTraceId` immediately before the call, and the same ID appears on
+the inference and its Diff. Correlation uses this ID rather than list
+length, so an internal auth or format retry within one Try retains each
+dispatched request, while a failure before dispatch creates no inference.
+Usage from a completed round belongs to its last dispatched call; earlier
+failed sends keep their zero-token status. The service tier is read from
+each dispatch's final body, so a fallback without Flex keeps its own
+default tier rather than inheriting the refused send's tier. Only a
+successful final dispatch whose reply reaches the client is `final`.
+Search rounds remain `continuation`, and a later Try within the client
+request starts a `retry`. This is the route accounting for an agent request
+such as Codex Responses routed to an external provider. Native Codex and
+subscription paths keep their existing bridge, eligibility, and
+authentication rules; this ledger does not bypass or change them. See
+[`trace.go`](../../internal/gateway/trace.go),
 [`inference_capture.go`](../../internal/gateway/inference_capture.go) and
 [`promptdiff.go`](../../internal/gateway/promptdiff.go).
 
