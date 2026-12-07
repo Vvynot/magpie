@@ -608,6 +608,112 @@ func TestPromptDiffUnkeyedLocalStateStaysContentFree(t *testing.T) {
 	}
 }
 
+func TestPromptDiffUnkeyedRequestKeepsKeyedBaseline(t *testing.T) {
+	s, p, _ := promptDiffFixture(t)
+	if err := settings.Save(settings.Settings{PromptDiffDetailed: true}); err != nil {
+		t.Fatal(err)
+	}
+	requests := []struct {
+		keyID string
+		body  string
+	}{
+		{
+			keyID: "caller-a",
+			body:  `{"model":"m1","system":"keyed-secret-a","messages":[{"role":"user","content":"same opening"}]}`,
+		},
+		{
+			body: `{"model":"m1","system":"unkeyed-secret","messages":[{"role":"user","content":"same opening"}]}`,
+		},
+		{
+			keyID: "caller-a",
+			body:  `{"model":"m1","system":"keyed-secret-b","messages":[{"role":"user","content":"same opening"}]}`,
+		},
+	}
+	for _, request := range requests {
+		ctx, in := promptDiffCallerContext(62, request.keyID, "session-a")
+		res, err := s.forwardOnce(ctx, p, provider.Chat, "/v1/chat/completions", []byte(request.body), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+	}
+	reports := s.takePromptDiffs(62)
+	if len(reports) != len(requests) {
+		t.Fatalf("reports = %d, want %d", len(reports), len(requests))
+	}
+	if got := reports[1]; got.Structure != "not-compared" || got.Against != 0 ||
+		got.SystemBytes != 0 || got.SystemFingerprint != "" ||
+		got.ToolsBytes != 0 || got.ToolsFingerprint != "" ||
+		got.MessagesBytes != 0 || got.MessagesFingerprint != "" {
+		t.Fatalf("unkeyed request retained or compared content: %+v", got)
+	}
+	if got := reports[2]; got.Structure != "compared" || got.Against != 1 || got.FirstDifferenceField != "system" {
+		t.Fatalf("keyed request after an unkeyed one did not compare with its baseline: %+v", got)
+	}
+}
+
+func TestPromptDiffUnkeyedRequestPurgesDisabledDetails(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		disable func(*testing.T)
+	}{
+		{
+			name: "setting off",
+			disable: func(t *testing.T) {
+				t.Helper()
+				if err := settings.Save(settings.Settings{}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "setting unreadable",
+			disable: func(t *testing.T) {
+				t.Helper()
+				if err := os.WriteFile(settings.Path(), []byte(`{"promptDiffDetailed":`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, p, _ := promptDiffFixture(t)
+			if err := settings.Save(settings.Settings{PromptDiffDetailed: true}); err != nil {
+				t.Fatal(err)
+			}
+			body := `{"model":"m1","messages":[{"role":"user","content":"private"}]}`
+			promptDiffForward(t, s, p, 63, body)
+			s.promptDiff.mu.Lock()
+			retained := len(s.promptDiff.previous)
+			s.promptDiff.mu.Unlock()
+			if retained != 1 || !s.promptDiff.hasBodies.Load() {
+				t.Fatalf("before disabling: retained=%d has bodies=%v", retained, s.promptDiff.hasBodies.Load())
+			}
+
+			tc.disable(t)
+			ctx, in := promptDiffCallerContext(63, "", "session-1")
+			res, err := s.forwardOnce(ctx, p, provider.Chat, "/v1/chat/completions", []byte(body), in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res.Body.Close()
+
+			s.promptDiff.mu.Lock()
+			retained, timer, detailed := len(s.promptDiff.previous), s.promptDiff.timer, s.promptDiff.detailed
+			s.promptDiff.mu.Unlock()
+			if retained != 0 || timer != nil || detailed || s.promptDiff.hasBodies.Load() {
+				t.Fatalf("after unkeyed request: retained=%d timer=%v detailed=%v has bodies=%v",
+					retained, timer, detailed, s.promptDiff.hasBodies.Load())
+			}
+			reports := s.takePromptDiffs(63)
+			if len(reports) != 2 || reports[1].Structure != "not-compared" ||
+				reports[1].SystemFingerprint != "" || reports[1].MessagesFingerprint != "" {
+				t.Fatalf("unkeyed request after disabling = %+v", reports)
+			}
+		})
+	}
+}
+
 // Authenticated requests are still eligible, while two sessions with the
 // same caller and opening never become each other's detailed baseline.
 func TestPromptDiffAuthenticatedSessionsStayApart(t *testing.T) {

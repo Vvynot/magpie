@@ -187,7 +187,17 @@ func (s *Server) observePromptDiff(ctx context.Context, p provider.Provider, to 
 	}
 	epoch := s.promptDiff.epoch.Load()
 	caller, _ := ctx.Value(promptDiffCallerKey{}).(promptDiffCaller)
-	detailed := caller.allow && promptDiffDetailsEnabled()
+	// Unkeyed traffic neither joins nor clears authenticated comparisons. It
+	// reads settings only when retained bodies need a fail-closed recheck.
+	eligible := caller.allow
+	detailed := false
+	if eligible || s.promptDiff.hasBodies.Load() {
+		if promptDiffDetailsEnabled() {
+			detailed = eligible
+		} else {
+			s.promptDiff.invalidateDetails()
+		}
+	}
 	if detailed && s.promptDiff.epoch.Load() != epoch {
 		detailed = false
 	}
@@ -196,7 +206,6 @@ func (s *Server) observePromptDiff(ctx context.Context, p provider.Provider, to 
 	}
 
 	if !detailed {
-		s.promptDiff.forgetDetails()
 		s.promptDiff.add(ctx, summary)
 		return traceID
 	}
@@ -393,13 +402,6 @@ func (p *promptDiffStore) take(routeID int64) []PromptDiffSummary {
 	out := append([]PromptDiffSummary(nil), route.attempts...)
 	delete(p.routes, routeID)
 	return out
-}
-
-func (p *promptDiffStore) forgetDetails() {
-	if !p.hasBodies.Load() {
-		return
-	}
-	p.invalidateDetails()
 }
 
 // invalidateDetails drops every retained body. The epoch prevents an
