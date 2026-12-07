@@ -442,7 +442,7 @@ type Settings struct {
 	// message. It is off by default, this computer's own (KeepOwn), and
 	// always off while HideRequestText is on. Raw bodies are kept in process
 	// memory only for requests authenticated with a gateway key. Raw bodies
-	// and cache-key values are never stored or exported.
+	// and cache-key values are never written to persistent storage or exported.
 	PromptDiffDetailed bool `json:"promptDiffDetailed,omitempty"`
 	// RequestArchive keeps each call the gateway serves — its headers and
 	// bodies both ways, secrets taken out — in the S3 bucket (or Azure Blob container) sync keeps
