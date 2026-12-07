@@ -22,6 +22,7 @@ import (
 // arguments it was started with to out, and whose icon is one blue PNG.
 func fakeClaude(t *testing.T, root, out string) string {
 	t.Helper()
+	noSystemClaude(t)
 	app := filepath.Join(root, "Claude.app")
 	for _, d := range []string{"MacOS", "Resources"} {
 		if err := os.MkdirAll(filepath.Join(app, "Contents", d), 0o755); err != nil {
@@ -67,6 +68,17 @@ func fakeClaude(t *testing.T, root, out string) string {
 		t.Fatal(err)
 	}
 	return app
+}
+
+func noSystemClaude(t *testing.T) {
+	useSystemClaude(t, filepath.Join(t.TempDir(), "Applications", "Claude.app"))
+}
+
+func useSystemClaude(t *testing.T, app string) {
+	t.Helper()
+	old := systemClaudeApp
+	systemClaudeApp = app
+	t.Cleanup(func() { systemClaudeApp = old })
 }
 
 func noRegister(t *testing.T) *[]string {
@@ -172,6 +184,34 @@ func TestScriptFindsClaudeMoved(t *testing.T) {
 	b, err := exec.Command(s).CombinedOutput()
 	if err == nil || !strings.Contains(string(b), "not installed") {
 		t.Fatalf("no Claude: %v %s", err, b)
+	}
+}
+
+// The system-wide fallback is reached by tests only through a synthetic app:
+// executing this launcher must never start Claude.app installed on the machine.
+func TestScriptUsesTestSystemFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	out := filepath.Join(home, "args")
+	systemApp := fakeClaude(t, filepath.Join(home, "System Applications"), out)
+	useSystemClaude(t, systemApp)
+	dir := filepath.Join(home, "iso-3p")
+	script := filepath.Join(home, "run.sh")
+	contents := Script(filepath.Join(home, "Gone", "Claude.app"), "Claude", dir, "")
+	if !strings.Contains(contents, systemApp) {
+		t.Fatalf("the launcher does not carry the test system fallback %q:\n%s", systemApp, contents)
+	}
+	if err := os.WriteFile(script, []byte(contents), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := exec.Command(script).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, b)
+	}
+	if args, _ := os.ReadFile(out); string(args) != "--user-data-dir="+dir+"\n" {
+		t.Fatalf("args %q", args)
 	}
 }
 

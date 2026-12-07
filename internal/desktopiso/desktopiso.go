@@ -72,6 +72,10 @@ const mark = "made by magpie (#5671)"
 // of its own: a script without it is one made before (Outdated).
 const scriptVersion = "# magpie launcher 2: Desktop runs from Contents/Helpers/Claude.app"
 
+// systemClaudeApp is where a user-installed Claude.app may have moved. Tests
+// give it a synthetic path so running their launcher cannot start that app.
+var systemClaudeApp = "/Applications/Claude.app"
+
 //go:embed magpie.png
 var badgePNG []byte
 
@@ -145,7 +149,7 @@ func Script(claudeApp, exe, dir, claudeDir string) string {
 		"here=\n" +
 		"case \"$0\" in /*.app/Contents/MacOS/*) [ \"$(/usr/bin/uname)\" = Darwin ] && here=\"${0%/Contents/MacOS/*}\" ;; esac\n" +
 		"copy=\"$here/Contents/Helpers/Claude.app\"\n" +
-		"for app in " + q(claudeApp) + " /Applications/Claude.app \"$HOME/Applications/Claude.app\"; do\n" +
+		"for app in " + q(claudeApp) + " " + q(systemClaudeApp) + " \"$HOME/Applications/Claude.app\"; do\n" +
 		"\tif [ -x \"$app/Contents/MacOS/$exe\" ]; then\n" +
 		"\t\tif [ -n \"$here\" ] && ! /usr/bin/cmp -s \"$app/Contents/Info.plist\" \"$copy/Contents/Info.plist\" &&\n" +
 		"\t\t\t[ \"$(/usr/bin/stat -f %d \"$app\")\" = \"$(/usr/bin/stat -f %d \"$here\")\" ]; then\n" +
