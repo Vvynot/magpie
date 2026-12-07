@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -55,6 +56,23 @@ func promptDiffContext(routeID int64) context.Context {
 	f.route.Store(&Route{ID: routeID})
 	ctx := context.WithValue(context.Background(), inflightKey{}, f)
 	return context.WithValue(ctx, promptDiffCallerKey{}, promptDiffCaller{keyID: "test-caller", allow: true})
+}
+
+func promptDiffCallerContext(routeID int64, keyID, session string) (context.Context, http.Header) {
+	f := &inflight{}
+	f.route.Store(&Route{ID: routeID})
+	r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/chat/completions", nil).WithContext(
+		context.WithValue(context.Background(), inflightKey{}, f),
+	)
+	r.RemoteAddr = "127.0.0.1:5000"
+	if keyID != "" {
+		r = r.WithContext(access.WithIdentity(r.Context(), access.Identity{KeyID: keyID}))
+	}
+	in := http.Header{}
+	if session != "" {
+		in.Set("X-Magpie-Session", session)
+	}
+	return withPromptDiffCaller(r.Context()), in
 }
 
 func promptDiffForward(t *testing.T, s *Server, p provider.Provider, routeID int64, body string) {
@@ -527,9 +545,10 @@ func TestPromptDiffCallerEligibilityFailsClosed(t *testing.T) {
 		forwarded  bool
 		want       bool
 	}{
-		{name: "loopback", remoteAddr: "127.0.0.1:5000", want: true},
+		{name: "loopback without identity", remoteAddr: "127.0.0.1:5000"},
 		{name: "authenticated remote", remoteAddr: "192.168.1.9:5000", keyID: "friend", want: true},
 		{name: "authenticated forwarded", remoteAddr: "127.0.0.1:5000", keyID: "friend", forwarded: true, want: true},
+		{name: "authenticated loopback", remoteAddr: "127.0.0.1:5000", keyID: "owner", want: true},
 		{name: "remote without identity", remoteAddr: "192.168.1.9:5000"},
 		{name: "forwarded loopback without identity", remoteAddr: "127.0.0.1:5000", forwarded: true},
 	} {
@@ -542,11 +561,83 @@ func TestPromptDiffCallerEligibilityFailsClosed(t *testing.T) {
 			if tc.forwarded {
 				r.Header.Set("X-Forwarded-For", "203.0.113.9")
 			}
-			got, _ := withPromptDiffCaller(r.Context(), r).Value(promptDiffCallerKey{}).(promptDiffCaller)
+			got, _ := withPromptDiffCaller(r.Context()).Value(promptDiffCallerKey{}).(promptDiffCaller)
 			if got.allow != tc.want || got.keyID != tc.keyID {
 				t.Fatalf("caller = %+v, want allow=%v key=%q", got, tc.want, tc.keyID)
 			}
 		})
+	}
+}
+
+// An unkeyed local client, including native Codex, gets the content-free
+// per-dispatch totals. Detailed bodies fail closed, so two requests without
+// a session or key cannot form a shared baseline from the same opening.
+func TestPromptDiffUnkeyedLocalStateStaysContentFree(t *testing.T) {
+	s, p, _ := promptDiffFixture(t)
+	if err := settings.Save(settings.Settings{PromptDiffDetailed: true}); err != nil {
+		t.Fatal(err)
+	}
+	firstBody := `{"model":"m1","system":"unkeyed-secret-a","messages":[{"role":"user","content":"same opening"}]}`
+	secondBody := `{"model":"m1","system":"unkeyed-secret-b","messages":[{"role":"user","content":"same opening"}]}`
+	for _, body := range []string{firstBody, secondBody} {
+		ctx, in := promptDiffCallerContext(60, "", "")
+		res, err := s.forwardOnce(ctx, p, provider.Chat, "/v1/chat/completions", []byte(body), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+	}
+	reports := s.takePromptDiffs(60)
+	if len(reports) != 2 {
+		t.Fatalf("reports = %d, want two content-free dispatches", len(reports))
+	}
+	for i, got := range reports {
+		if got.TotalBytes == 0 || got.Structure != "not-compared" || got.Against != 0 || got.FirstDifference != -1 {
+			t.Fatalf("report %d retained detailed state: %+v", i+1, got)
+		}
+		if got.SystemBytes != 0 || got.SystemFingerprint != "" || got.ToolsBytes != 0 ||
+			got.ToolsFingerprint != "" || got.MessagesBytes != 0 || got.MessagesFingerprint != "" {
+			t.Fatalf("report %d retained content detail: %+v", i+1, got)
+		}
+	}
+	s.promptDiff.mu.Lock()
+	retained := len(s.promptDiff.previous)
+	s.promptDiff.mu.Unlock()
+	if retained != 0 || s.promptDiff.hasBodies.Load() {
+		t.Fatalf("unkeyed local requests retained previous=%d bodies=%v", retained, s.promptDiff.hasBodies.Load())
+	}
+}
+
+// Authenticated requests are still eligible, while two sessions with the
+// same caller and opening never become each other's detailed baseline.
+func TestPromptDiffAuthenticatedSessionsStayApart(t *testing.T) {
+	s, p, _ := promptDiffFixture(t)
+	if err := settings.Save(settings.Settings{PromptDiffDetailed: true}); err != nil {
+		t.Fatal(err)
+	}
+	for i, session := range []string{"session-a", "session-b"} {
+		body := `{"model":"m1","system":"session-secret-` + strconv.Itoa(i+1) + `","messages":[{"role":"user","content":"same opening"}]}`
+		ctx, in := promptDiffCallerContext(61, "caller-a", session)
+		res, err := s.forwardOnce(ctx, p, provider.Chat, "/v1/chat/completions", []byte(body), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+	}
+	reports := s.takePromptDiffs(61)
+	if len(reports) != 2 {
+		t.Fatalf("reports = %d, want two", len(reports))
+	}
+	for i, got := range reports {
+		if got.Structure != "captured" || got.Against != 0 || got.ByteLCP != 0 || got.FirstDifferenceField != "" {
+			t.Fatalf("session %d used another session's baseline: %+v", i+1, got)
+		}
+	}
+	s.promptDiff.mu.Lock()
+	retained := len(s.promptDiff.previous)
+	s.promptDiff.mu.Unlock()
+	if retained != 2 {
+		t.Fatalf("retained previous bodies = %d, want one per authenticated session", retained)
 	}
 }
 

@@ -27,9 +27,9 @@ import (
 // Prompt Diff compares a request's final outbound body against the last
 // body for the same stable scope. Reports carry sizes and keyed hashes of
 // prompt sections, never their bytes. Detailed mode retains one bounded
-// body per scope in memory so it can name a changed field or message. It is
-// off unless Settings' machine-local PromptDiffDetailed is on, and it is
-// also off when Show request content is off.
+// body per scope in process memory so it can name a changed field or message.
+// It is off unless Settings' machine-local PromptDiffDetailed is on, Show
+// request content is on, and the request authenticated with a gateway key.
 const (
 	promptDiffSnapshotBytes = 1 << 20
 	// At most 64 previous bodies, each at most 1 MiB, are retained.
@@ -238,24 +238,13 @@ func (s *Server) observePromptDiff(ctx context.Context, p provider.Provider, to 
 }
 
 // withPromptDiffCaller records whether Detailed Prompt Diff may retain this
-// request. An authenticated gateway key is always enough and is part of the
-// scope. A request with no such key is eligible only when it is directly
-// from this computer. Forwarding headers fail closed even when a proxy has
-// been configured to trust its clients, so another machine's prompt can
-// never inherit this computer's consent by reaching magpie through a tunnel.
-func withPromptDiffCaller(ctx context.Context, r *http.Request) context.Context {
+// request. Only an authenticated gateway key is enough. The key is part of
+// the scope, and unkeyed local requests still receive content-free per-dispatch
+// statistics but never have their bodies retained or compared.
+func withPromptDiffCaller(ctx context.Context) context.Context {
 	caller := promptDiffCaller{keyID: access.Caller(ctx).KeyID}
 	caller.allow = caller.keyID != ""
-	if !caller.allow && !hasForwardHeaders(r) {
-		caller.allow = local(r) || ownAddress(r)
-	}
 	return context.WithValue(ctx, promptDiffCallerKey{}, caller)
-}
-
-func hasForwardHeaders(r *http.Request) bool {
-	return slices.ContainsFunc(forwardHeaders, func(name string) bool {
-		return r.Header.Get(name) != ""
-	})
 }
 
 func promptDiffBody(req *http.Request, limit int) ([]byte, bool, error) {

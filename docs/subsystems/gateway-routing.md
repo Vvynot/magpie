@@ -676,6 +676,15 @@ change them. See [`trace.go`](../../internal/gateway/trace.go),
 [`inference_capture.go`](../../internal/gateway/inference_capture.go) and
 [`promptdiff.go`](../../internal/gateway/promptdiff.go).
 
+Per-dispatch Prompt Diff totals are content-free and remain available to
+unkeyed local clients, including the native Codex path. Detailed comparison
+of a previous final body is an explicit machine-local setting and retains
+that body only in process memory. It requires an authenticated gateway key,
+so an unfamiliar or unkeyed local caller cannot share comparison state with
+another client by sending the same conversation opening. Scope also includes
+the gateway-key identity, client session, provider, account, route, model and
+protocol, keeping authenticated sessions apart.
+
 ## Constraints and failure behavior
 
 - A request `serve` answers itself before routing it (`turnedAway`: an unknown or switched-off model, a paused key, an account outside a key's accounts, every account held at its usage cap, a sealed subagent task and the rest) gets a finished row on the Routing page with its status and reason (`turnedAwayRoute` in [`turned_away_route.go`](../../internal/gateway/turned_away_route.go)) beside its usage row. Before, it had the usage row only. A Codex compaction held at the cap set in magpie answered "You've hit your usage limit" every turn, and the Routing page showed nothing (canlee886 on X; `TestTurnedAwayRequestHasARoute`, `TestCodexPathCappedLeavingModelCompactsLocally`).
